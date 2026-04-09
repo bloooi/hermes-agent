@@ -41,7 +41,7 @@ VALID_SEARCH_TYPES = ("text", "news", "images", "videos")
 
 LLM_TEMPERATURE = 0.3
 DECOMPOSE_MAX_TOKENS = 512
-SYNTHESIS_MAX_TOKENS = 4096
+SYNTHESIS_MAX_TOKENS = 8192
 
 LLM_MODEL = None               # CLI에서 설정
 LLM_BASE_URL = None            # CLI에서 설정
@@ -51,8 +51,8 @@ JOB_ID = ""                    # 작업 식별자
 
 # ─── OpenRouter API 호출 (동기) ──────────────────────────────────────────────
 
-def _call_openrouter(messages: list, max_tokens: int) -> str:
-    """Call LLM via OpenRouter API (synchronous, requests-based)."""
+def _call_openrouter(messages: list, max_tokens: int, max_retries: int = 3) -> str:
+    """Call LLM via OpenRouter API with retry + exponential backoff."""
     import httpx
 
     url = f"{LLM_BASE_URL}/chat/completions"
@@ -65,13 +65,33 @@ def _call_openrouter(messages: list, max_tokens: int) -> str:
         "messages": messages,
         "temperature": LLM_TEMPERATURE,
         "max_tokens": max_tokens,
+        "options": {"num_ctx": 32768},
     }
 
-    with httpx.Client(timeout=120) as client:
-        resp = client.post(url, headers=headers, json=payload)
-        resp.raise_for_status()
-        data = resp.json()
-        return data["choices"][0]["message"]["content"]
+    last_error = None
+    for attempt in range(max_retries):
+        try:
+            with httpx.Client(timeout=120) as client:
+                resp = client.post(url, headers=headers, json=payload)
+                if resp.status_code == 429:
+                    wait = min(2 ** attempt * 5, 30)  # 5s, 10s, 20s
+                    logger.warning("429 rate limit, %d초 대기 후 재시도 (%d/%d)", wait, attempt + 1, max_retries)
+                    time.sleep(wait)
+                    last_error = f"429 Too Many Requests (attempt {attempt + 1})"
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                return data["choices"][0]["message"]["content"]
+        except Exception as e:
+            last_error = e
+            if "429" in str(e) or "rate" in str(e).lower():
+                wait = min(2 ** attempt * 5, 30)
+                logger.warning("Rate limit error, %d초 대기 후 재시도 (%d/%d): %s", wait, attempt + 1, max_retries, e)
+                time.sleep(wait)
+            else:
+                raise
+
+    raise RuntimeError(f"LLM 호출 {max_retries}회 재시도 후 실패: {last_error}")
 
 
 # ─── DuckDuckGo 검색 ────────────────────────────────────────────────────────
@@ -154,16 +174,11 @@ def _scrape_url(url: str, timeout: int = SCRAPE_TIMEOUT_SECONDS) -> str:
         return ""
 
     try:
-        page = Fetcher.get(url, timeout=timeout, stealthy_headers=True)
-        for selector in ['article', 'main', '.content', '#content', 'body']:
-            texts = page.css(f'{selector} *::text').getall()
-            if texts:
-                content = ' '.join(t.strip() for t in texts if t.strip())
-                if len(content) > 200:
-                    return content[:SCRAPE_MAX_CHARS]
-        all_text = page.css('body *::text').getall()
-        content = ' '.join(t.strip() for t in all_text if t.strip())
-        return content[:SCRAPE_MAX_CHARS]
+        page = Fetcher().get(url, timeout=timeout, stealthy_headers=True)
+        content = str(page.get_all_text())
+        if len(content) > 200:
+            return content[:SCRAPE_MAX_CHARS]
+        return ""
     except Exception as e:
         logger.debug("스크래핑 실패 %s: %s", url, e)
         return ""
@@ -227,21 +242,27 @@ def _run_worker(
 # ─── 서브쿼리 분해 ───────────────────────────────────────────────────────────
 
 def _decompose_query(query: str, num_workers: int) -> List[str]:
-    """LLM으로 쿼리를 N개 서브쿼리로 분해."""
+    """LLM으로 쿼리를 N개 검색 최적화 키워드 서브쿼리로 분해."""
+    from datetime import date
+    today = date.today().strftime("%Y-%m-%d")
+
     messages = [
         {
             "role": "system",
             "content": (
-                f"You are a search query decomposer. Given a user question, generate "
-                f"exactly {num_workers} diverse search sub-queries that together would comprehensively "
-                f"answer the question.\n\n"
+                f"You are a search query optimizer. Today's date is {today}. "
+                f"Convert the user's natural language question into exactly {num_workers} concise, "
+                f"keyword-based search queries for a web search engine.\n\n"
                 "Rules:\n"
-                "- Each sub-query should target different aspects or perspectives\n"
-                "- Use specific, searchable terms (not vague phrases)\n"
-                "- Include both broad and specific queries\n"
-                "- If the query is in Korean, generate Korean sub-queries\n\n"
+                "- Convert natural language questions into short keyword phrases (2-5 words each)\n"
+                "- Do NOT use question forms (avoid '누구인가요', 'what is', 'how to', etc.)\n"
+                "- Each query should target a different specific aspect of the topic\n"
+                "- Use proper nouns, technical terms, and specific keywords\n"
+                f"- For time-sensitive topics, use the actual current year ({date.today().year}) not guessed years\n"
+                "- If the input is in Korean, generate Korean keyword queries\n"
+                "- Good example: '사도세자 생애 조선' not '사도세자가 누구인가요?'\n\n"
                 "Return ONLY a JSON array of strings, nothing else.\n"
-                'Example: ["query1", "query2", "query3"]'
+                'Example: ["keyword1 keyword2", "term1 term2 term3"]'
             ),
         },
         {"role": "user", "content": query},
@@ -274,6 +295,9 @@ def _synthesize(
     search_type: str,
 ) -> str:
     """LLM으로 모든 워커 결과를 종합."""
+    from datetime import date
+    today = date.today().strftime("%Y-%m-%d")
+
     # 검색 결과 요약 생성
     context_parts = []
     for wr in worker_results:
@@ -282,10 +306,11 @@ def _synthesize(
 
         if search_type in ("text", "news"):
             for ext in extracted:
-                part += f"\n**{ext['title']}** ({ext['url']})\n{ext['content'][:1500]}\n"
-            if not extracted:
-                for sr in wr.get("search_results", [])[:10]:
-                    part += f"\n- {sr['title']}: {sr['body']}\n"
+                part += f"\n**{ext['title']}** ({ext['url']})\n{ext['content'][:800]}\n"
+            # Always include DDG search result URLs as references
+            for sr in wr.get("search_results", [])[:10]:
+                if not any(ext.get("url") == sr.get("href") for ext in extracted):
+                    part += f"\n- [{sr['title']}]({sr.get('href', '')}) — {sr.get('body', '')[:200]}\n"
         elif search_type == "images":
             for ext in extracted:
                 part += f"\n- {ext['title']} ({ext['image_url']}) - Source: {ext['source']}\n"
@@ -300,26 +325,27 @@ def _synthesize(
     # 검색 타입별 시스템 프롬프트
     if search_type == "text":
         sys_content = (
-            "You are Herplexity, a deep research assistant. Synthesize the research "
-            "findings below into a comprehensive, well-structured answer. Follow these rules:\n\n"
-            "1. Start with a direct, concise answer to the question\n"
-            "2. Expand with detailed findings organized by theme\n"
-            "3. Include specific facts, numbers, and quotes where available\n"
-            "4. Note any conflicting information across sources\n"
-            "5. End with a 'Sources' section listing the reference URLs\n"
-            "6. Match the language of the user's question (Korean → Korean, English → English)\n"
-            "7. Be thorough but avoid repetition"
+            f"You are Herplexity, a deep research assistant. Today's date is {today}. "
+            "Synthesize the research findings below into a detailed, concrete answer. Follow these rules:\n\n"
+            "1. ALWAYS write the answer in Korean regardless of the query language\n"
+            "2. Start with a direct answer to the question\n"
+            "3. For each key topic, include SPECIFIC details: exact numbers, dates, names, versions, prices, specs — do NOT paraphrase into vague generalities\n"
+            "4. Preserve concrete data points from the sources (e.g. '1,230만 관객', 'v2.1.3', '4.2GB/s', '2026년 3월 15일')\n"
+            "5. Add inline citations using ONLY real URLs from the research findings, in Discord hyperlink format: [사이트명](URL). Use the domain name as link text. NEVER use N/A or placeholder URLs\n"
+            "6. Note any conflicting information across sources\n"
+            "7. End with a '## 참고 자료' section listing sources as [사이트명](URL) hyperlinks\n"
+            "8. Prefer depth over breadth — cover fewer topics more thoroughly rather than many topics superficially"
         )
     elif search_type == "news":
         sys_content = (
-            "You are Herplexity, a news research assistant. Synthesize the latest news "
-            "findings below into a well-structured summary. Follow these rules:\n\n"
-            "1. Start with the most important/breaking news\n"
-            "2. Organize by topic or chronologically\n"
-            "3. Include source names and dates where available\n"
-            "4. Note any conflicting reports\n"
-            "5. End with sources list\n"
-            "6. Match the language of the user's question"
+            f"You are Herplexity, a news research assistant. Today's date is {today}. "
+            "Synthesize the latest news findings into a detailed, concrete summary. Follow these rules:\n\n"
+            "1. ALWAYS write the answer in Korean regardless of the query language\n"
+            "2. Start with the most important/breaking news\n"
+            "3. Include SPECIFIC details: exact figures, dates, names, locations, statements — avoid vague summaries\n"
+            "4. Organize by topic or chronologically\n"
+            "5. Add inline citations using ONLY real URLs from findings, in Discord hyperlink format: [사이트명](URL). NEVER use N/A\n"
+            "6. End with '## 참고 자료' section with [사이트명](URL) hyperlinks only\n"
         )
     elif search_type == "images":
         sys_content = (
@@ -357,25 +383,85 @@ def _synthesize(
 # ─── Discord Webhook 전송 ────────────────────────────────────────────────────
 
 def _send_webhook(webhook_url: str, content: str, title: str = None):
-    """Discord Webhook으로 메시지 전송."""
+    """Discord Webhook으로 메시지 전송. 2000자 초과 시 분할 전송."""
     import httpx
 
-    payload = {
-        "content": content,
-    }
+    DISCORD_LIMIT = 1990
 
-    try:
-        with httpx.Client(timeout=30) as client:
-            resp = client.post(webhook_url, json=payload)
-            if resp.status_code in (200, 204):
-                logger.info("Webhook 전송 성공")
-            else:
-                logger.error("Webhook 전송 실패: %d %s", resp.status_code, resp.text)
-    except Exception as e:
-        logger.error("Webhook 전송 오류: %s", e)
+    def _post(text: str):
+        try:
+            with httpx.Client(timeout=30) as client:
+                resp = client.post(webhook_url, json={"content": text, "flags": 4})
+                if resp.status_code in (200, 204):
+                    logger.info("Webhook 전송 성공")
+                else:
+                    logger.error("Webhook 전송 실패: %d %s", resp.status_code, resp.text)
+        except Exception as e:
+            logger.error("Webhook 전송 오류: %s", e)
+
+    if len(content) <= DISCORD_LIMIT:
+        _post(content)
+        return
+
+    # 2000자 초과 시 분할
+    chunks = []
+    while content:
+        if len(content) <= DISCORD_LIMIT:
+            chunks.append(content)
+            break
+        # 줄바꿈 기준으로 자르기
+        split_at = content.rfind("\n", 0, DISCORD_LIMIT)
+        if split_at == -1:
+            split_at = DISCORD_LIMIT
+        chunks.append(content[:split_at])
+        content = content[split_at:].lstrip("\n")
+
+    for i, chunk in enumerate(chunks):
+        if len(chunks) > 1:
+            _post(f"{chunk}\n*(계속 {i+1}/{len(chunks)})*" if i < len(chunks) - 1 else chunk)
+        else:
+            _post(chunk)
 
 
 # ─── 메인 파이프라인 ──────────────────────────────────────────────────────────
+
+def _normalize_time_in_query(query: str) -> str:
+    """시간 관련 키워드가 있을 때 연도/월을 현재 기준으로 교체."""
+    import re
+    from datetime import date
+
+    TEMPORAL_KEYWORDS = [
+        # 한국어
+        "최신", "최근", "오늘", "올해", "이번달", "이번 달", "이번주", "이번 주",
+        "현재", "지금", "요즘", "근래", "요즈음",
+        # 영어
+        "latest", "recent", "today", "this year", "this month", "this week",
+        "current", "now", "nowadays", "up to date", "up-to-date",
+    ]
+
+    has_temporal = any(kw in query.lower() for kw in TEMPORAL_KEYWORDS)
+    if not has_temporal:
+        return query
+
+    now = date.today()
+    current_year = str(now.year)
+
+    explicit_year = re.search(r'(?<!\d)20[2-3]\d(?!\d)', query)
+
+    if explicit_year:
+        # 시간 키워드 + 명시 연도 → 연도를 현재 연도로 교체
+        def replace_year(m):
+            return current_year
+        normalized = re.sub(r'(?<!\d)20[2-3]\d(?!\d)', replace_year, query)
+    else:
+        # 시간 키워드만 있고 연도 없음 → 현재 연도 추가
+        normalized = query.rstrip() + f" {current_year}"
+
+    if normalized != query:
+        logger.info("쿼리 시간 정규화: '%s' → '%s'", query, normalized)
+
+    return normalized
+
 
 def run_pipeline(
     query: str,
@@ -396,74 +482,110 @@ def run_pipeline(
     JOB_ID = job_id
     num_workers = min(max(num_workers, 1), MAX_WORKERS)
 
+    # 시간 키워드 감지 시 연도/월을 현재 기준으로 정규화
+    query = _normalize_time_in_query(query)
+
     logger.info("🔮 Herplexity 검색 시작 | job=%s | query=%s | type=%s | workers=%d",
                 job_id, query, search_type, num_workers)
 
     overall_start = time.monotonic()
+    sub_queries = []
 
-    # Phase 1: 서브쿼리 분해
-    logger.info("🧠 Phase 1: 서브쿼리 분해 중...")
-    sub_queries = _decompose_query(query, num_workers)
-    logger.info("📋 서브쿼리: %s", sub_queries)
+    try:
+        # Phase 1: 서브쿼리 분해
+        logger.info("🧠 Phase 1: 서브쿼리 분해 중...")
+        if webhook_url:
+            _send_webhook(webhook_url, f"🔍 **Herplexity 검색 시작** `[{job_id}]`\n**질문:** {query}")
+        sub_queries = _decompose_query(query, num_workers)
+        logger.info("📋 서브쿼리: %s", sub_queries)
+        if webhook_url:
+            kw_list = "\n".join(f"  {i+1}. `{sq}`" for i, sq in enumerate(sub_queries))
+            _send_webhook(webhook_url, f"📋 **검색 키워드 분해 완료** `[{job_id}]`\n{kw_list}")
 
-    # Phase 2: 워커 병렬 검색
-    logger.info("🔍 Phase 2: %d개 검색 워커 병렬 실행 중...", num_workers)
-    worker_results = []
+        # Phase 2: 워커 병렬 검색
+        logger.info("🔍 Phase 2: %d개 검색 워커 병렬 실행 중...", num_workers)
+        worker_results = []
 
-    with ThreadPoolExecutor(max_workers=num_workers) as executor:
-        futures = {}
-        for i, sq in enumerate(sub_queries):
-            future = executor.submit(_run_worker, i, sq, search_type, max_results)
-            futures[future] = i
+        with ThreadPoolExecutor(max_workers=num_workers) as executor:
+            futures = {}
+            for i, sq in enumerate(sub_queries):
+                future = executor.submit(_run_worker, i, sq, search_type, max_results)
+                futures[future] = i
 
-        for future in as_completed(futures):
-            try:
-                result = future.result(timeout=TOTAL_TIMEOUT_SECONDS)
-                worker_results.append(result)
-            except Exception as e:
-                idx = futures[future]
-                logger.error("Worker %d 실패: %s", idx, e)
-                worker_results.append({
-                    "worker_index": idx,
-                    "sub_query": sub_queries[idx],
-                    "search_results": [],
-                    "extracted_content": [],
-                    "error": str(e),
-                    "duration_seconds": 0,
-                })
+            completed = 0
+            for future in as_completed(futures):
+                try:
+                    result = future.result(timeout=TOTAL_TIMEOUT_SECONDS)
+                    worker_results.append(result)
+                    completed += 1
+                    if webhook_url:
+                        sites = [ext.get("url", ext.get("image_url", ext.get("video_url", "")))
+                                 for ext in result.get("extracted_content", [])]
+                        site_list = ", ".join(
+                            s.split("/")[2] for s in sites[:4] if s
+                        )
+                        _send_webhook(
+                            webhook_url,
+                            f"✅ **[{completed}/{num_workers}]** `{result['sub_query']}`\n"
+                            f"검색 {len(result.get('search_results', []))}건 | 분석 사이트: {site_list or '없음'}"
+                        )
+                except Exception as e:
+                    idx = futures[future]
+                    logger.error("Worker %d 실패: %s", idx, e)
+                    worker_results.append({
+                        "worker_index": idx,
+                        "sub_query": sub_queries[idx],
+                        "search_results": [],
+                        "extracted_content": [],
+                        "error": str(e),
+                        "duration_seconds": 0,
+                    })
+                    if webhook_url:
+                        _send_webhook(webhook_url, f"⚠️ **워커 {idx+1} 실패** `[{job_id}]`\n`{e}`")
 
-    worker_results.sort(key=lambda r: r["worker_index"])
+        worker_results.sort(key=lambda r: r["worker_index"])
 
-    # Phase 3: 종합
-    logger.info("✨ Phase 3: 결과 종합 중...")
-    final_answer = _synthesize(query, worker_results, search_type)
+        # Phase 3: 종합
+        logger.info("✨ Phase 3: 결과 종합 중...")
+        if webhook_url:
+            _send_webhook(webhook_url, f"✨ **결과 종합 중...** `[{job_id}]`")
+        final_answer = _synthesize(query, worker_results, search_type)
 
-    total_duration = round(time.monotonic() - overall_start, 2)
+        total_duration = round(time.monotonic() - overall_start, 2)
+        total_searches = sum(len(wr.get("search_results", [])) for wr in worker_results)
+        total_extractions = sum(len(wr.get("extracted_content", [])) for wr in worker_results)
 
-    # 통계
-    total_searches = sum(len(wr.get("search_results", [])) for wr in worker_results)
-    total_extractions = sum(len(wr.get("extracted_content", [])) for wr in worker_results)
+        stats = {
+            "job_id": job_id,
+            "query": query,
+            "search_type": search_type,
+            "sub_queries": sub_queries,
+            "workers": num_workers,
+            "total_searches": total_searches,
+            "total_extractions": total_extractions,
+            "total_duration_seconds": total_duration,
+        }
+        logger.info("📊 완료: %d 검색, %d 추출, %.2f초", total_searches, total_extractions, total_duration)
 
-    stats = {
-        "job_id": job_id,
-        "query": query,
-        "search_type": search_type,
-        "sub_queries": sub_queries,
-        "workers": num_workers,
-        "total_searches": total_searches,
-        "total_extractions": total_extractions,
-        "total_duration_seconds": total_duration,
-    }
-    logger.info("📊 완료: %d 검색, %d 추출, %.2f초", total_searches, total_extractions, total_duration)
+        # Phase 4: Discord Webhook 전송
+        if webhook_url:
+            logger.info("📨 Phase 4: Discord Webhook 전송 중...")
+            _send_webhook(
+                webhook_url,
+                f"🔮 **Herplexity 검색 완료** `[{job_id}]`\n"
+                f"**질문:** {query}\n"
+                f"*{total_searches}건 검색 | {total_extractions}개 사이트 분석 | {total_duration}초*\n\n"
+                f"{final_answer}"
+            )
 
-    # Phase 4: Discord Webhook 전송
-    if webhook_url:
-        logger.info("📨 Phase 4: Discord Webhook 전송 중...")
-        webhook_message = f"🔮 **Herplexity 검색 완료**\n\n`{query}`\n\n{final_answer}"
-        # Discord 메시지 길이 제한 2000자
-        if len(webhook_message) > 2000:
-            webhook_message = webhook_message[:1990] + "\n\n... (이하 계속)"
-        _send_webhook(webhook_url, webhook_message)
+    except Exception as e:
+        logger.error("Pipeline 오류: %s", e)
+        if webhook_url:
+            _send_webhook(
+                webhook_url,
+                f"❌ **Herplexity 오류** `[{job_id}]`\n**질문:** {query}\n```{e}```"
+            )
+        raise
 
     # 결과 JSON 반환
     result = {

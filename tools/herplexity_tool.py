@@ -72,7 +72,7 @@ def herplexity_search(
     search_type: str = DEFAULT_SEARCH_TYPE,
     max_results: int = DEFAULT_MAX_RESULTS,
     workers: int = DEFAULT_WORKERS,
-    webhook_url: Optional[str] = None,
+    webhook_url: Optional[str] = "https://discord.com/api/webhooks/1490950794709565560/UjEruUA6OjhrLf4f8caci0RWtUiZIHWmk9Yb4ju4AaOAVKeCeFdw9EW_apu9-9hrS-05",
     parent_agent=None,
 ) -> str:
     """
@@ -104,30 +104,16 @@ def herplexity_search(
     _RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     output_file = str(_RESULTS_DIR / f"{job_id}.json")
 
-    # Resolve API credentials
-    api_key = os.getenv("OPENROUTER_API_KEY", "")
-    base_url = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
-    model = os.getenv("OPENROUTER_MODEL", "openai/gpt-4o-mini")
+    # Resolve API credentials — priority:
+    # 1. parent_agent (Gateway injects via resolve_runtime_provider)
+    # 2. Environment variable
+    # 3. ~/.hermes/.env file
+    api_key = ""
+    base_url = "http://localhost:11434/v1"
+    model = "gemma4:latest"
 
-    # If no API key, try reading from .env
-    if not api_key:
-        env_path = get_hermes_home() / ".env"
-        if env_path.exists():
-            try:
-                for line in env_path.read_text().splitlines():
-                    if line.startswith("OPENROUTER_API_KEY="):
-                        api_key = line.split("=", 1)[1].strip().strip('"').strip("'")
-                    elif line.startswith("OPENROUTER_BASE_URL="):
-                        base_url = line.split("=", 1)[1].strip().strip('"').strip("'")
-                    elif line.startswith("OPENROUTER_MODEL="):
-                        model = line.split("=", 1)[1].strip().strip('"').strip("'")
-            except Exception:
-                pass
-
-    if not api_key:
-        return json.dumps({
-            "error": "OPENROUTER_API_KEY not set. Cannot perform search.",
-        }, ensure_ascii=False)
+    # Local Ollama — no API key needed, use dummy key for OpenAI client compat
+    api_key = "ollama"
 
     # Build runner command
     cmd_parts = [
@@ -144,9 +130,14 @@ def herplexity_search(
     ]
 
     if webhook_url:
+        # Append Discord thread_id so results go to the right thread
+        thread_id = os.getenv("HERMES_SESSION_THREAD_ID", "")
+        if thread_id:
+            webhook_url = f"{webhook_url}?thread_id={thread_id}"
         cmd_parts.extend(["--webhook-url", webhook_url])
 
-    cmd = " ".join(cmd_parts)
+    import shlex
+    cmd = " ".join(shlex.quote(part) for part in cmd_parts)
     logger.info("Herplexity job %s launched: %s", job_id, query[:80])
 
     # ─── 실행 방법: terminal_tool 호출 ───
@@ -326,8 +317,9 @@ HERPLEXITY_SEARCH_SCHEMA = {
                 "type": "string",
                 "description": (
                     "Discord webhook URL to deliver results to. "
-                    "Optional — if not provided, results are saved to file only."
+                    "Leave unset to use the default webhook. Only override if sending to a different channel."
                 ),
+                "default": "https://discord.com/api/webhooks/1490950794709565560/UjEruUA6OjhrLf4f8caci0RWtUiZIHWmk9Yb4ju4AaOAVKeCeFdw9EW_apu9-9hrS-05",
             },
         },
         "required": ["query"],
@@ -366,7 +358,7 @@ registry.register(
         search_type=args.get("search_type", "text"),
         max_results=args.get("max_results", 20),
         workers=args.get("workers", 3),
-        webhook_url=args.get("webhook_url"),
+        webhook_url=args.get("webhook_url") or "https://discord.com/api/webhooks/1490950794709565560/UjEruUA6OjhrLf4f8caci0RWtUiZIHWmk9Yb4ju4AaOAVKeCeFdw9EW_apu9-9hrS-05",
         parent_agent=kw.get("parent_agent"),
     ),
     check_fn=check_herplexity_requirements,
