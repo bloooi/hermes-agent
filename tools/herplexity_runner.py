@@ -163,6 +163,20 @@ def _ddg_search(
     return results
 
 
+def _fallback_search_types(search_type: str) -> List[str]:
+    if search_type == "news":
+        return ["text"]
+    if search_type in ("images", "videos"):
+        return ["text"]
+    return []
+
+
+def _fallback_query(query: str, original_type: str, fallback_type: str) -> str:
+    if original_type == "news" and fallback_type == "text":
+        return f"{query} 기사 OR 뉴스"
+    return query
+
+
 # ─── Scrapling 페이지 추출 ────────────────────────────────────────────────────
 
 def _scrape_url(url: str, timeout: int = SCRAPE_TIMEOUT_SECONDS) -> str:
@@ -198,11 +212,38 @@ def _run_worker(
 
     # Step 1: DuckDuckGo 검색
     search_results = _ddg_search(sub_query, search_type, max_results)
-    logger.info("[Worker %d] 검색 결과 %d개", worker_index, len(search_results))
+    search_type_used = search_type
+    fallback_applied = False
+    fallback_note = ""
+
+    if not search_results:
+        for fallback_type in _fallback_search_types(search_type):
+            fallback_query = _fallback_query(sub_query, search_type, fallback_type)
+            logger.warning(
+                "[Worker %d] %s 검색 결과 0건. %s fallback 시도: %s",
+                worker_index,
+                search_type,
+                fallback_type,
+                fallback_query,
+            )
+            search_results = _ddg_search(fallback_query, fallback_type, max_results)
+            if search_results:
+                search_type_used = fallback_type
+                fallback_applied = True
+                fallback_note = f"fallback:{search_type}->{fallback_type}"
+                break
+
+    logger.info(
+        "[Worker %d] 검색 결과 %d개 (requested=%s, used=%s)",
+        worker_index,
+        len(search_results),
+        search_type,
+        search_type_used,
+    )
 
     # Step 2: 상위 URL 본문 추출 (텍스트/뉴스 검색만)
     extracted = []
-    if search_type in ("text", "news"):
+    if search_type_used in ("text", "news"):
         urls_to_scrape = [r["href"] for r in search_results[:SCRAPE_TOP_N_URLS] if r.get("href")]
         for url in urls_to_scrape:
             content = _scrape_url(url)
@@ -212,15 +253,13 @@ def _run_worker(
                     "title": next((r["title"] for r in search_results if r["href"] == url), ""),
                     "content": content,
                 })
-    elif search_type == "images":
-        # 이미지 검색은 이미지 URL + 소스 정보만 수집
+    elif search_type_used == "images":
         extracted = [{
             "title": r["title"],
             "image_url": r.get("image_url", r.get("href", "")),
             "source": r["body"],
         } for r in search_results[:10]]
-    elif search_type == "videos":
-        # 비디오 검색은 비디오 URL + 설명 수집
+    elif search_type_used == "videos":
         extracted = [{
             "title": r["title"],
             "video_url": r.get("video_url", r.get("href", "")),
@@ -236,6 +275,10 @@ def _run_worker(
         "search_results": search_results,
         "extracted_content": extracted,
         "duration_seconds": duration,
+        "search_type_requested": search_type,
+        "search_type_used": search_type_used,
+        "fallback_applied": fallback_applied,
+        "fallback_note": fallback_note,
     }
 
 
@@ -463,6 +506,32 @@ def _normalize_time_in_query(query: str) -> str:
     return normalized
 
 
+def _build_no_results_answer(query: str, search_type: str, worker_results: List[Dict[str, Any]]) -> str:
+    fallback_notes = [wr.get("fallback_note") for wr in worker_results if wr.get("fallback_note")]
+    errors = [wr.get("error") for wr in worker_results if wr.get("error")]
+
+    details = []
+    if fallback_notes:
+        details.append(f"- 적용된 fallback: {', '.join(fallback_notes)}")
+    if errors:
+        details.append(f"- 워커 오류: {' | '.join(errors[:3])}")
+
+    detail_block = "\n".join(details)
+    if detail_block:
+        detail_block = f"\n{detail_block}"
+
+    return (
+        f"⚠️ '{query}' 검색이 완료됐지만 유효한 검색 결과를 확보하지 못했습니다.\n\n"
+        f"- 요청 검색 타입: {search_type}\n"
+        f"- 워커 수: {len(worker_results)}\n"
+        f"- 현재 상태: total_searches = 0{detail_block}\n\n"
+        "권장 조치:\n"
+        "1. 같은 질문을 text 검색 타입으로 다시 시도\n"
+        "2. DDGS 네트워크/응답 상태 확인\n"
+        "3. 필요하면 다른 검색 도구로 fallback\n"
+    )
+
+
 def run_pipeline(
     query: str,
     job_id: str,
@@ -549,7 +618,6 @@ def run_pipeline(
         logger.info("✨ Phase 3: 결과 종합 중...")
         if webhook_url:
             _send_webhook(webhook_url, f"✨ **결과 종합 중...** `[{job_id}]`")
-        final_answer = _synthesize(query, worker_results, search_type)
 
         total_duration = round(time.monotonic() - overall_start, 2)
         total_searches = sum(len(wr.get("search_results", [])) for wr in worker_results)
@@ -564,8 +632,15 @@ def run_pipeline(
             "total_searches": total_searches,
             "total_extractions": total_extractions,
             "total_duration_seconds": total_duration,
+            "fallbacks_applied": [wr.get("fallback_note") for wr in worker_results if wr.get("fallback_note")],
         }
         logger.info("📊 완료: %d 검색, %d 추출, %.2f초", total_searches, total_extractions, total_duration)
+
+        if total_searches == 0:
+            logger.warning("검색 결과가 0건입니다. 종합 대신 no-results 응답을 생성합니다.")
+            final_answer = _build_no_results_answer(query, search_type, worker_results)
+        else:
+            final_answer = _synthesize(query, worker_results, search_type)
 
         # Phase 4: Discord Webhook 전송
         if webhook_url:

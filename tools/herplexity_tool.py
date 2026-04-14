@@ -27,6 +27,7 @@ Dependencies: ddgs, scrapling, httpx
 import json
 import logging
 import os
+import sys
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -42,12 +43,37 @@ DEFAULT_SEARCH_TYPE = "text"
 DEFAULT_MAX_RESULTS = 20
 DEFAULT_WORKERS = 3
 MAX_WORKERS = 6
+DEFAULT_WEBHOOK_ENV_VAR = "HERMES_HERPLEXITY_WEBHOOK_URL"
+DEFAULT_PYTHON_ENV_VAR = "HERMES_HERPLEXITY_PYTHON"
 
 # Runner 스크립트 경로 (도구와 함께 배포)
 _RUNNER_PATH = Path(__file__).parent / "herplexity_runner.py"
 
 # 결과 저장 디렉토리
 _RESULTS_DIR = get_hermes_home() / "herplexity_results"
+
+
+def _resolve_default_webhook_url() -> str:
+    """Resolve the default Discord webhook URL from environment only."""
+    return os.getenv(DEFAULT_WEBHOOK_ENV_VAR, "").strip()
+
+
+def _resolve_runner_python() -> str:
+    """Use the current venv/interpreter when available to avoid system Python drift."""
+    explicit = os.getenv(DEFAULT_PYTHON_ENV_VAR, "").strip()
+    if explicit:
+        return explicit
+
+    venv = os.getenv("VIRTUAL_ENV", "").strip()
+    if venv:
+        candidate = Path(venv) / "bin" / "python"
+        if candidate.exists():
+            return str(candidate)
+
+    if sys.executable:
+        return sys.executable
+
+    return "python3"
 
 
 # ─── Availability Check ─────────────────────────────────────────────────────
@@ -72,7 +98,7 @@ def herplexity_search(
     search_type: str = DEFAULT_SEARCH_TYPE,
     max_results: int = DEFAULT_MAX_RESULTS,
     workers: int = DEFAULT_WORKERS,
-    webhook_url: Optional[str] = "https://discord.com/api/webhooks/1490950794709565560/UjEruUA6OjhrLf4f8caci0RWtUiZIHWmk9Yb4ju4AaOAVKeCeFdw9EW_apu9-9hrS-05",
+    webhook_url: Optional[str] = None,
     parent_agent=None,
 ) -> str:
     """
@@ -116,8 +142,9 @@ def herplexity_search(
     api_key = "ollama"
 
     # Build runner command
+    runner_python = _resolve_runner_python()
     cmd_parts = [
-        "python3", str(_RUNNER_PATH),
+        runner_python, str(_RUNNER_PATH),
         "--query", query,
         "--job-id", job_id,
         "--api-key", api_key,
@@ -129,12 +156,13 @@ def herplexity_search(
         "--output-file", output_file,
     ]
 
-    if webhook_url:
+    resolved_webhook_url = (webhook_url or _resolve_default_webhook_url()).strip()
+    if resolved_webhook_url:
         # Append Discord thread_id so results go to the right thread
         thread_id = os.getenv("HERMES_SESSION_THREAD_ID", "")
         if thread_id:
-            webhook_url = f"{webhook_url}?thread_id={thread_id}"
-        cmd_parts.extend(["--webhook-url", webhook_url])
+            resolved_webhook_url = f"{resolved_webhook_url}?thread_id={thread_id}"
+        cmd_parts.extend(["--webhook-url", resolved_webhook_url])
 
     import shlex
     cmd = " ".join(shlex.quote(part) for part in cmd_parts)
@@ -146,7 +174,6 @@ def herplexity_search(
     try:
         from tools.registry import registry
 
-        term_env = os.environ.copy()
         result = registry.dispatch(
             "terminal",
             {
@@ -158,7 +185,20 @@ def herplexity_search(
         result_data = json.loads(result) if isinstance(result, str) else result
         session_id = result_data.get("session_id", "")
 
-        status = f"✅ Herplexity 검색 시작됨\n\n🔍 쿼리: `{query}`\n📊 타입: {search_type} | 워커: {workers}개 | 결과: {max_results}개\n🆔 Job ID: `{job_id}`\n📁 결과: `{output_file}`\n\n검색이 완료되면 결과가 Discord로 전송됩니다.\n상태 확인: `herplexity_status({job_id!r})`"
+        delivery_line = (
+            "검색이 완료되면 Discord webhook으로 결과가 전송됩니다."
+            if resolved_webhook_url
+            else "webhook이 설정되지 않아 결과는 결과 파일에만 저장됩니다."
+        )
+        status = (
+            f"✅ Herplexity 검색 시작됨\n\n"
+            f"🔍 쿼리: `{query}`\n"
+            f"📊 타입: {search_type} | 워커: {workers}개 | 결과: {max_results}개\n"
+            f"🆔 Job ID: `{job_id}`\n"
+            f"📁 결과: `{output_file}`\n\n"
+            f"{delivery_line}\n"
+            f"상태 확인: `herplexity_status({job_id!r})`"
+        )
 
         if session_id:
             status += f"\n🔄 프로세스: `{session_id}`"
@@ -232,15 +272,31 @@ def herplexity_status(job_id: str) -> str:
 
         answer = data.get("answer", "")[:500]
         stats = data.get("stats", {})
+        total_searches = stats.get("total_searches", 0)
+        if total_searches == 0:
+            return json.dumps({
+                "status": "completed_empty",
+                "job_id": job_id,
+                "query": stats.get("query", ""),
+                "sub_queries": stats.get("sub_queries", []),
+                "total_searches": total_searches,
+                "total_duration_seconds": stats.get("total_duration_seconds", 0),
+                "answer_preview": answer,
+                "message": (
+                    f"⚠️ Job {job_id} 완료됐지만 검색 결과가 없습니다.\n\n"
+                    f"검색: 0개 | 시간: {stats.get('total_duration_seconds', 0):.1f}초"
+                ),
+            }, ensure_ascii=False)
+
         return json.dumps({
             "status": "completed",
             "job_id": job_id,
             "query": stats.get("query", ""),
             "sub_queries": stats.get("sub_queries", []),
-            "total_searches": stats.get("total_searches", 0),
+            "total_searches": total_searches,
             "total_duration_seconds": stats.get("total_duration_seconds", 0),
             "answer_preview": answer,
-            "message": f"✅ Job {job_id} 완료\n\n검색: {stats.get('total_searches', 0)}개 |\n시간: {stats.get('total_duration_seconds', 0):.1f}초",
+            "message": f"✅ Job {job_id} 완료\n\n검색: {total_searches}개 |\n시간: {stats.get('total_duration_seconds', 0):.1f}초",
         }, ensure_ascii=False)
 
     except Exception as e:
@@ -316,10 +372,9 @@ HERPLEXITY_SEARCH_SCHEMA = {
             "webhook_url": {
                 "type": "string",
                 "description": (
-                    "Discord webhook URL to deliver results to. "
-                    "Leave unset to use the default webhook. Only override if sending to a different channel."
+                    "Optional Discord webhook URL to deliver results to. "
+                    f"If omitted, the tool uses ${DEFAULT_WEBHOOK_ENV_VAR} when available."
                 ),
-                "default": "https://discord.com/api/webhooks/1490950794709565560/UjEruUA6OjhrLf4f8caci0RWtUiZIHWmk9Yb4ju4AaOAVKeCeFdw9EW_apu9-9hrS-05",
             },
         },
         "required": ["query"],
@@ -358,7 +413,7 @@ registry.register(
         search_type=args.get("search_type", "text"),
         max_results=args.get("max_results", 20),
         workers=args.get("workers", 3),
-        webhook_url=args.get("webhook_url") or "https://discord.com/api/webhooks/1490950794709565560/UjEruUA6OjhrLf4f8caci0RWtUiZIHWmk9Yb4ju4AaOAVKeCeFdw9EW_apu9-9hrS-05",
+        webhook_url=args.get("webhook_url"),
         parent_agent=kw.get("parent_agent"),
     ),
     check_fn=check_herplexity_requirements,
